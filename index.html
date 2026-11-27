@@ -106,6 +106,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
 </section>
 </main>
 
+<script src="https://cdn.jsdelivr.net/npm/mp4box@0.5.2/dist/mp4box.all.min.js"></script>
 <script>
 {
 const $ = id => document.getElementById(id);
@@ -141,8 +142,41 @@ $('file').addEventListener('change', e => {
 });
 
 // ---------- 오디오 추출 → 16kHz 모노 ----------
+// .mov/.mp4에서 오디오 트랙(AAC)만 꺼내 ADTS로 감싸기 → 메모리 적게 쓰고 아이폰 mov도 처리
+async function extractAAC(f){
+  if(!window.MP4Box) throw new Error('mp4box 로드 실패');
+  const buf = await f.arrayBuffer(); buf.fileStart = 0;
+  return new Promise((resolve, reject) => {
+    const mp4 = MP4Box.createFile(); const frames = []; let cfg = null;
+    mp4.onError = e => reject(new Error('mp4 파싱 실패: '+e));
+    mp4.onReady = info => {
+      const t = info.audioTracks && info.audioTracks[0];
+      if(!t) return reject(new Error('오디오 트랙이 없어요'));
+      if(!/^mp4a/.test(t.codec)) return reject(new Error('AAC가 아닌 오디오: '+t.codec));
+      const aot = +(t.codec.split('.')[2] || 2);
+      const rates = [96000,88200,64000,48000,44100,32000,24000,22050,16000,12000,11025,8000,7350];
+      const fi = rates.indexOf(t.audio.sample_rate);
+      cfg = {profile: Math.max(1, Math.min(4, aot)) - 1, fi: fi < 0 ? 4 : fi, ch: t.audio.channel_count || 2};
+      mp4.setExtractionOptions(t.id, null, {nbSamples: 500});
+      mp4.start();
+    };
+    mp4.onSamples = (id, u, samples) => {
+      for(const s of samples){
+        const L = s.data.length + 7, h = new Uint8Array(7);
+        h[0]=0xFF; h[1]=0xF1; h[2]=(cfg.profile<<6)|(cfg.fi<<2)|(cfg.ch>>2); h[3]=((cfg.ch&3)<<6)|(L>>11);
+        h[4]=(L>>3)&0xFF; h[5]=((L&7)<<5)|0x1F; h[6]=0xFC;
+        frames.push(h, new Uint8Array(s.data));
+      }
+      if(samples.length) mp4.releaseUsedSamples(id, samples[samples.length-1].number);
+    };
+    try{ mp4.appendBuffer(buf); mp4.flush(); }catch(e){ return reject(e); }
+    setTimeout(() => frames.length ? resolve(new Blob(frames, {type:'audio/aac'})) : reject(new Error('오디오 샘플 없음')), 0);
+  });
+}
 async function decodeAudio(f){
-  const buf = await f.arrayBuffer();
+  let src = f;
+  try{ src = await extractAAC(f); }catch(e){ console.warn('AAC 추출 실패, 원본으로 디코딩 시도', e); }
+  const buf = await src.arrayBuffer();
   const AC = window.AudioContext || window.webkitAudioContext;
   const ac = new AC();
   try{
@@ -188,9 +222,10 @@ $('go').addEventListener('click', async () => {
     let pcm = null;
     try{ pcm = await decodeAudio(file); }
     catch(e){
+      console.warn(e);
       if(file.size < 24.5*1048576){ status(st,'영상 그대로 전송 중...'); prog(bar,0.3);
         segs = (await transcribe(file, file.name)).map(s=>({start:s.start,end:s.end,text:s.text.trim()}));
-      } else throw new Error('이 영상의 오디오를 읽지 못했어요. mp4/mov로 다시 저장해 보세요.');
+      } else throw new Error('이 영상의 오디오를 읽지 못했어요. ('+(e && e.message || e)+')');
     }
     if(pcm){
       const per = CHUNK_SEC*RATE, n = Math.ceil(pcm.length/per);
