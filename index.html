@@ -71,8 +71,10 @@ button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-vis
   <h2><span class="n">2</span>영상 선택 &amp; 자막 생성</h2>
   <label class="file" id="drop"><input id="file" type="file" accept="video/*,audio/*"><span id="fileLabel">탭해서 영상 선택 (사진 보관함 또는 파일 앱)</span></label>
   <div class="row" style="margin-top:10px">
-    <div><label for="lang">음성 언어</label>
-      <select id="lang"><option value="">자동 감지</option><option value="ko" selected>한국어</option><option value="en">영어</option><option value="ja">일본어</option><option value="zh">중국어</option></select></div>
+    <div><label for="lang">영상 속 말하는 언어</label>
+      <select id="lang"><option value="" selected>자동 감지</option><option value="ko">한국어</option><option value="en">영어</option><option value="ja">일본어</option><option value="zh">중국어</option></select></div>
+    <div><label for="target">자막 언어</label>
+      <select id="target"><option value="ko" selected>한국어 (외국어면 번역)</option><option value="">원래 언어 그대로</option></select></div>
     <div><label for="prompt">고유명사 힌트 (선택)</label>
       <input id="prompt" type="text" placeholder="예: 비트코인, 바이낸스, 이더리움"></div>
   </div>
@@ -209,13 +211,45 @@ async function transcribe(blob, name){
   if($('prompt').value.trim()) fd.append('prompt', $('prompt').value.trim());
   const r = await fetch('https://api.openai.com/v1/audio/transcriptions', {method:'POST', headers:{Authorization:'Bearer '+$('key').value.trim()}, body:fd});
   if(!r.ok){ let m = r.status+''; try{ m += ' · ' + (await r.json()).error.message }catch(e){} throw new Error(m); }
-  return (await r.json()).segments || [];
+  const j = await r.json();
+  if(j.language) detectedLang = j.language;
+  return j.segments || [];
+}
+let detectedLang = '';
+
+// ---------- 한국어 번역 (GPT) ----------
+const TRANSLATE_MODEL = 'gpt-5-mini';
+async function translateBatch(lines, context){
+  const body = {
+    model: TRANSLATE_MODEL,
+    response_format: {type:'json_object'},
+    messages: [
+      {role:'system', content:'너는 영상 자막 번역가다. 입력된 자막 줄들을 자연스럽고 간결한 한국어 자막으로 번역한다. 규칙: 줄 수와 순서를 정확히 유지(합치거나 나누지 말 것), 문장이 줄 사이에 끊겨 있으면 각 줄에 해당하는 부분만 자연스럽게 옮길 것, 회사·인물·제품 이름은 한국에서 통용되는 표기(예: Anthropic→앤트로픽, Palantir→팔란티어), 숫자와 단위는 정확히, 구어체 존댓말. 출력은 {"lines":[...]} JSON만.'},
+      {role:'user', content: JSON.stringify({앞부분_맥락: context, lines})}
+    ]
+  };
+  const r = await fetch('https://api.openai.com/v1/chat/completions', {method:'POST',
+    headers:{'Content-Type':'application/json', Authorization:'Bearer '+$('key').value.trim()}, body: JSON.stringify(body)});
+  if(!r.ok){ let m = r.status+''; try{ m += ' · ' + (await r.json()).error.message }catch(e){} throw new Error('번역 '+m); }
+  const out = JSON.parse((await r.json()).choices[0].message.content).lines;
+  if(!Array.isArray(out) || out.length !== lines.length) throw new Error('줄 수 불일치');
+  return out.map(String);
+}
+async function translateAll(st, bar){
+  const N = 40;
+  for(let i=0;i<segs.length;i+=N){
+    status(st, `한국어로 번역 중... ${Math.min(i+N,segs.length)}/${segs.length}`); prog(bar, i/segs.length);
+    const part = segs.slice(i,i+N), ctx = segs.slice(Math.max(0,i-5),i).map(s=>s.text);
+    let out = null;
+    for(let t=0;t<2 && !out;t++){ try{ out = await translateBatch(part.map(s=>s.text), ctx); }catch(e){ if(t) console.warn(e); if(String(e.message).startsWith('번역 4')) throw e; } }
+    if(out) part.forEach((s,k)=>{ s.orig = s.text; s.text = out[k].trim(); });
+  }
 }
 
 $('go').addEventListener('click', async () => {
   if(!$('key').value.trim()){ status($('st1'),'API 키를 먼저 입력해주세요.',true); $('key').focus(); return; }
   saveKey();
-  $('go').disabled = true; segs = []; renderSegs();
+  $('go').disabled = true; segs = []; detectedLang = ''; renderSegs();
   const st = $('st1'), bar = $('bar1');
   try{
     status(st,'오디오 추출 중... (긴 영상은 잠시 걸려요)'); prog(bar,0.02);
@@ -238,6 +272,8 @@ $('go').addEventListener('click', async () => {
       }
     }
     segs = segs.filter(s=>s.text);
+    const isKo = $('lang').value==='ko' || /^(ko|korean)$/i.test(detectedLang);
+    if($('target').value==='ko' && segs.length && !isKo) await translateAll(st, bar);
     prog(bar,1); setTimeout(()=>prog(bar,null),600);
     status(st, segs.length ? `완료! 자막 ${segs.length}개가 만들어졌어요.` : '인식된 음성이 없어요.', !segs.length);
     renderSegs(); $('burn').disabled = !segs.length; $('srt').disabled = !segs.length;
@@ -279,7 +315,7 @@ function wrapLines(ctx, text, maxW){
 function drawSub(ctx, W, H, text){
   if(!text) return;
   const fs = Math.round(Math.min(W,H) * (+$('size').value)/100);
-  ctx.font = `700 ${fs}px -apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif`;
+  ctx.font = `600 ${fs}px -apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif`;
   ctx.textAlign = 'center'; ctx.textBaseline = 'alphabetic';
   const lines = wrapLines(ctx, text, W*0.88), lh = fs*1.28;
   const bottom = H - H*(+$('pos').value)/100;
@@ -289,7 +325,11 @@ function drawSub(ctx, W, H, text){
   }
   lines.forEach((l,i)=>{
     const y = bottom - (lines.length-1-i)*lh;
-    ctx.lineJoin = 'round'; ctx.lineWidth = Math.max(2, fs*0.16); ctx.strokeStyle = 'rgba(0,0,0,.9)'; ctx.strokeText(l, W/2, y);
+    ctx.save();
+    ctx.shadowColor = 'rgba(0,0,0,.6)'; ctx.shadowBlur = fs*0.25; ctx.shadowOffsetY = fs*0.04;
+    ctx.lineJoin = 'round'; ctx.miterLimit = 2; ctx.lineWidth = Math.max(1.5, fs*0.09); ctx.strokeStyle = 'rgba(0,0,0,.85)';
+    ctx.strokeText(l, W/2, y);
+    ctx.restore();
     ctx.fillStyle = '#fff'; ctx.fillText(l, W/2, y);
   });
 }
